@@ -7,6 +7,8 @@ pub mod debrid_torrents;
 pub mod drive;
 pub mod faults;
 mod feeds;
+/// Fake file hosts: Gofile, Filekeeper, FileMirage, AkiraBox, Buzzheavier, Viking File.
+pub mod filehosts;
 pub mod ftp;
 mod github;
 pub mod growth;

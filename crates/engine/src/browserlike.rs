@@ -317,6 +317,9 @@ pub(crate) fn check_first(head: &Head, expects: bool) -> Result<(), Error> {
         s => return Err(Error::Status(s)),
     }
     let page = is_web_page(&head.headers) && !named(&head.headers);
+    if page && let Some(r) = crate::sites::not_a_file(&head.url) {
+        return Err(Error::Refused(r));
+    }
     if page && (expects || crate::sites::expects_file(&head.url)) {
         return Err(Error::GotWebPage);
     }

@@ -4,7 +4,9 @@
 //! digest the site publishes for it (Hugging Face's SHA-256 of a large file, GitHub's of a
 //! release file), which the finished download is checked against. A shared Google Drive folder
 //! (#2032), with its subfolders, listed from the folders' own pages (`sites::gdrive`), each file
-//! with its size and folders (Drive's pages publish no digest).
+//! with its size and folders (Drive's pages publish no digest). A Gofile share, with its
+//! subfolders, listed through the site's API (`sites::gofile`), each file with its size, its
+//! folders and the MD5 the site tells.
 //!
 //! What an API sends is the site's word, read defensively: a file's path must be a relative path
 //! of plain names (no `..`, `.`, empty names, `\`, drive letters or device names such as `CON`),
@@ -20,8 +22,8 @@ use reqwest::header::{self, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 
-use crate::download::{Error, Options, asking_client, build};
-use crate::sites::gdrive;
+use crate::download::{Error, Gofile, Options, asking_client, build};
+use crate::sites::{Refusal, gdrive, gofile};
 use crate::verify::{Algo, Hash};
 
 /// The most files a package lists.
@@ -40,6 +42,7 @@ pub enum Site {
     HuggingFace,
     GitHub,
     GoogleDrive,
+    Gofile,
 }
 
 impl Site {
@@ -49,6 +52,7 @@ impl Site {
             Site::HuggingFace => "Hugging Face",
             Site::GitHub => "GitHub",
             Site::GoogleDrive => "Google Drive",
+            Site::Gofile => gofile::SITE,
         }
     }
 }
@@ -87,6 +91,9 @@ pub enum Source {
         authuser: Option<String>,
         page: Url,
     },
+    /// A Gofile share (one file, or a folder of them; its link doesn't say which): its code, and
+    /// its page's address.
+    Gofile { id: String, page: Url },
 }
 
 /// The first part of a Hugging Face address that is the site's own page, not a model's owner.
@@ -124,9 +131,16 @@ impl Source {
     /// <name>`, `…/datasets/<owner>/<name>`), or a folder's (`…/tree/<revision>/<path>`), a
     /// GitHub release's or tag's page (`github.com/<owner>/<repo>/releases/tag/<tag>`,
     /// `…/releases/latest`), a Google Drive folder's link (`drive.google.com/drive/folders/
-    /// <id>`, `…/folderview?id=`, as `sites::gdrive` reads them); None for anything else (a
-    /// file's own address among them: it is downloaded as any file).
+    /// <id>`, `…/folderview?id=`, as `sites::gdrive` reads them), a Gofile share's
+    /// (`gofile.io/d/<code>`); None for anything else (a file's own address among them: it is
+    /// downloaded as any file).
     pub fn of(url: &Url) -> Option<Source> {
+        if let Some(id) = gofile::share(url).filter(|id| !gofile::is_file(id)) {
+            return Some(Source::Gofile {
+                id: id.to_owned(),
+                page: gofile::page(url, id)?,
+            });
+        }
         if let Some(link) = gdrive::parse(url).filter(|l| l.kind == gdrive::Kind::Folder) {
             if !url.username().is_empty() || url.password().is_some() {
                 return None;
@@ -171,6 +185,7 @@ impl Source {
             Source::HuggingFace { .. } => Site::HuggingFace,
             Source::GitHub { .. } => Site::GitHub,
             Source::GoogleDrive { .. } => Site::GoogleDrive,
+            Source::Gofile { .. } => Site::Gofile,
         }
     }
 }
@@ -411,6 +426,8 @@ pub async fn list_from(
             );
             list_gh(apis, owner, repo, tag.as_deref(), &h, opts).await
         }
+        // The browser's Gofile account, when it came with the link, to the API only.
+        Source::Gofile { id, page } => list_gofile(id, page, &headers, opts).await,
         Source::GoogleDrive {
             id,
             resource_key,
@@ -673,6 +690,13 @@ fn hf_files(body: &[u8], within: &[String]) -> Option<(Vec<TreeFile>, usize)> {
 fn sha256(hex: &str) -> Option<Hash> {
     Hash::parse(&format!("sha256:{}", hex.trim()))
         .filter(|h| h.algo == Algo::Sha256)
+        .map(Hash::published)
+}
+
+/// An MD5 as [`sha256`] (Gofile's).
+fn md5(hex: &str) -> Option<Hash> {
+    Hash::parse(&format!("md5:{}", hex.trim()))
+        .filter(|h| h.algo == Algo::Md5)
         .map(Hash::published)
 }
 
@@ -1062,6 +1086,107 @@ async fn list_drive(
         refused,
         gated: false,
         not_files,
+    })
+}
+
+/// The most folders of a Gofile share asked for, each a request of its own.
+const GOFILE_FOLDERS: usize = 50;
+/// How many files and folders Gofile's API is asked for at once, as its page asks.
+const GOFILE_PAGE: usize = 1000;
+
+/// A Gofile share's files, its subfolders' too, from the site's API, one folder after the other:
+/// each file with its folders under the share (their names made plain, `drive_name`), its size,
+/// its MD5 and its own page's link, which downloads it (`download::gofile_file`). A share of one
+/// file lists that file. A refusal anywhere is the listing's, as `list_drive`'s.
+async fn list_gofile(
+    id: &str,
+    page: &Url,
+    headers: &HeaderMap,
+    opts: &Options,
+) -> Result<Package, HubError> {
+    let site = Site::Gofile;
+    let client = asking_client(opts, page)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut api = Gofile::new(&client, page, headers, None, &cancel);
+    let mut queue = std::collections::VecDeque::from([(id.to_owned(), Vec::<String>::new())]);
+    let mut seen = std::collections::HashSet::from([id.to_owned()]);
+    let (mut files, mut refused, mut capped) = (Vec::new(), 0, false);
+    let mut title = None;
+    let mut asked = 0;
+    'folders: while let Some((id, path)) = queue.pop_front() {
+        for n in 1.. {
+            if asked == GOFILE_FOLDERS {
+                capped = true;
+                break 'folders;
+            }
+            asked += 1;
+            let contents = match api.contents(&id, n, GOFILE_PAGE).await {
+                Ok((contents, _)) => contents,
+                Err(Error::Refused(Refusal::Expired { .. })) => {
+                    return Err(HubError::NotFound(site));
+                }
+                Err(Error::Throttled(_, wait)) => return Err(HubError::Limited { site, wait }),
+                Err(e) => return Err(e.into()),
+            };
+            let (here, folders, more) = match contents {
+                gofile::Contents::File(f) => (vec![f], Vec::new(), false),
+                gofile::Contents::Folder {
+                    name,
+                    files,
+                    folders,
+                    more,
+                } => {
+                    if path.is_empty() {
+                        title = title.or(name);
+                    }
+                    (files, folders, more)
+                }
+            };
+            for f in here {
+                if files.len() == MAX_FILES {
+                    capped = true;
+                    break 'folders;
+                }
+                let (Some(name), Some(url)) = (drive_name(&f.name), gofile::page(page, &f.id))
+                else {
+                    refused += 1;
+                    continue;
+                };
+                files.push(File {
+                    url,
+                    folders: path.clone(),
+                    name,
+                    size: f.size,
+                    digest: f.md5.as_deref().and_then(md5),
+                });
+            }
+            for (id, name) in folders {
+                match drive_name(&name) {
+                    None => refused += 1,
+                    Some(_) if path.len() + 1 >= MAX_COMPONENTS => capped = true,
+                    Some(name) if seen.insert(id.clone()) => {
+                        queue.push_back((id, [path.clone(), vec![name]].concat()));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    let name = title.unwrap_or_else(|| id.to_owned());
+    let root = drive_name(&name).unwrap_or_else(|| id.to_owned());
+    Ok(Package {
+        site,
+        name,
+        page: page.clone(),
+        folder: vec![root],
+        files,
+        capped,
+        refused,
+        gated: false,
+        not_files: 0,
     })
 }
 

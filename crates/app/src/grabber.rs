@@ -279,7 +279,8 @@ pub struct Listed {
 pub type Read = Arc<Mutex<Option<Listed>>>;
 
 /// An address Link grabber reads for its files rather than downloads: an FTP folder (#1774), a
-/// Hugging Face repository or a GitHub release (#1772), a Google Drive folder (#2032).
+/// Hugging Face repository or a GitHub release (#1772), a Google Drive folder (#2032), a Gofile
+/// share.
 pub fn is_listing(url: &Url) -> bool {
     mdm_engine::folder::is_ftp_folder(url) || mdm_engine::hub::Source::of(url).is_some()
 }
@@ -575,7 +576,14 @@ impl Grabber {
             // A folder's list said its size (FTP's, a site's API): not looked up again. An FTP
             // folder (#1774), a repository or a release (#1772) is read for its files as a web
             // page is, never downloaded itself.
-            let folder = is_listing(&url);
+            // A Gofile share found on a page isn't read in turn, and may be one file: looked up as
+            // a file's link is.
+            let own = d.referer.is_none() && d.page.is_none() && !d.from_page;
+            let maybe_file = matches!(
+                mdm_engine::hub::Source::of(&url),
+                Some(mdm_engine::hub::Source::Gofile { .. })
+            );
+            let folder = is_listing(&url) && (own || !maybe_file);
             let listed = d.size.is_some() || folder;
             let unticked = d.unticked;
             let category = category_of(magnet, &name, &url, d.referer.as_deref());
@@ -2049,7 +2057,10 @@ pub fn package_read(
         if p.capped { ", listed in part" } else { "" },
         if p.refused > 0 { ", some left out" } else { "" },
     );
-    let drive = p.site == mdm_engine::hub::Site::GoogleDrive;
+    use mdm_engine::hub::Site;
+    let drive = p.site == Site::GoogleDrive;
+    // A share made for its files, whose links name nothing: Google Drive's, Gofile's.
+    let shared = drive || p.site == Site::Gofile;
     let mut notes = Vec::new();
     if p.capped && drive {
         notes.push(crate::i18n::fmt(
@@ -2111,15 +2122,16 @@ pub fn package_read(
         .into_iter()
         .map(|f| Imported {
             url: f.url.into(),
-            // A Drive file's link names nothing (`…/view`): its name is the folder's.
-            name: drive.then_some(f.name),
+            // A Drive file's link names nothing (`…/view`), nor a Gofile file's: its name is the
+            // folder's.
+            name: shared.then_some(f.name),
             // And the package is named after the folder, not its page's address (an ID).
-            package: drive.then(|| p.name.clone()),
+            package: shared.then(|| p.name.clone()),
             referer: Some(page.clone()),
             page: from.page.clone(),
             // The browser's Google sign-in, for a folder shared with the account only: its
-            // files are Drive's too.
-            cookies: if drive { from.cookies.clone() } else { None },
+            // files are Drive's too. And the browser's Gofile account.
+            cookies: if shared { from.cookies.clone() } else { None },
             user_agent: from.user_agent.clone(),
             private: from.private,
             folder: p.folder.clone(),
@@ -2128,7 +2140,7 @@ pub fn package_read(
             checksum: f.digest,
             // A repository's or a release's files are ticked as wanted (#1772); a folder's
             // link is for its files (#2032).
-            unticked: !drive,
+            unticked: !shared,
             ..Default::default()
         })
         .collect();
@@ -2145,9 +2157,9 @@ pub fn hub_state(e: &mdm_engine::hub::HubError) -> LinkState {
     use mdm_engine::hub::{HubError, Site};
     let site = |s: mdm_engine::hub::Site| s.name();
     match e {
-        // Google Drive answers 429 to anyone, signed in or not.
+        // Google Drive answers 429 to anyone, signed in or not; so does Gofile.
         HubError::Limited {
-            site: s @ Site::GoogleDrive,
+            site: s @ (Site::GoogleDrive | Site::Gofile),
             ..
         } => LinkState::Failed {
             short: crate::i18n::t("Try again later").to_owned(),
@@ -2182,7 +2194,7 @@ pub fn hub_state(e: &mdm_engine::hub::HubError) -> LinkState {
                 full,
             }
         }
-        HubError::NotFound(s @ Site::GoogleDrive) => LinkState::Failed {
+        HubError::NotFound(s @ (Site::GoogleDrive | Site::Gofile)) => LinkState::Failed {
             short: crate::i18n::t("Not found").to_owned(),
             full: crate::i18n::fmt(
                 // i18n: Link grabber, the hover tip of a Google Drive folder's status ({site}: "Google Drive"): no folder at this link, or one the signed-in account may not open
@@ -3010,6 +3022,106 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// A Gofile share's link is listed as a Drive folder is: its files come ticked, as one package
+    /// in the share's name, named and sized as Gofile has them (their links name nothing), with
+    /// the browser's account the link came with. One that is gone, or that Gofile won't tell now,
+    /// says so in Gofile's name.
+    #[test]
+    fn a_gofile_shares_files_come_ticked_with_their_names() {
+        use mdm_engine::hub::{File, HubError, Package, Site};
+        let share = "https://gofile.io/d/AbC123";
+        let sent = Imported {
+            cookies: Some("accountToken=x".into()),
+            ..link(share, None)
+        };
+        let read = |listed: Result<Package, HubError>| {
+            let mut g = grabber();
+            g.add(vec![sent.clone()], "Pasted".into(), |_| false);
+            assert!(g.to_check().is_empty(), "a share isn't looked up");
+            let reads = g.to_read();
+            assert_eq!(reads.len(), 1);
+            let slot: Read = Default::default();
+            g.reading(reads[0].0, slot.clone());
+            *slot.lock().unwrap() = Some(package_read(listed, &sent, false));
+            for (links, note) in g.pages_read() {
+                g.add(links, note, |_| false);
+            }
+            g
+        };
+        let file = |n: &str, folders: &[&str], name: &str| File {
+            url: Url::parse(&format!(
+                "https://gofile.io/d/0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f{n}"
+            ))
+            .unwrap(),
+            folders: folders.iter().map(|f| (*f).to_owned()).collect(),
+            name: name.to_owned(),
+            size: Some(10),
+            digest: None,
+        };
+        let g = read(Ok(Package {
+            site: Site::Gofile,
+            name: "Holiday videos".into(),
+            page: Url::parse(share).unwrap(),
+            folder: vec!["Holiday videos".into()],
+            files: vec![
+                file("0", &[], "beach.mp4"),
+                file("1", &["Day 2"], "hills.mp4"),
+            ],
+            capped: true,
+            refused: 0,
+            gated: false,
+            not_files: 0,
+        }));
+        assert!(
+            g.source.contains("Holiday videos: only its first 2 files"),
+            "{}",
+            g.source
+        );
+        let files: Vec<&Link> = g.links.iter().skip(1).collect();
+        let names: Vec<String> = files.iter().map(|l| l.shown_name()).collect();
+        assert_eq!(names, ["beach.mp4", "Day 2/hills.mp4"]);
+        assert!(files.iter().all(|l| l.on), "a share's files come ticked");
+        assert!(g.to_check().is_empty(), "their sizes are known");
+        assert_eq!(g.packages[files[0].pkg].name, "Holiday videos");
+        let picked = g.picked();
+        assert!(
+            picked[0]
+                .links
+                .iter()
+                .all(|l| l.0.cookies.as_deref() == Some("accountToken=x"))
+        );
+
+        // Found on a page, it is a link among others: looked up, and downloaded if it is a file.
+        let mut g = grabber();
+        g.add(
+            vec![link(share, Some("https://example.com/post"))],
+            "Browser".into(),
+            |_| false,
+        );
+        assert!(g.to_read().is_empty());
+        assert_eq!(g.to_check().len(), 1);
+        assert!(g.links[0].on);
+
+        for (e, status) in [
+            (HubError::NotFound(Site::Gofile), "Not found"),
+            (
+                HubError::Limited {
+                    site: Site::Gofile,
+                    wait: None,
+                },
+                "Try again later",
+            ),
+        ] {
+            match &read(Err(e)).links[0].state {
+                LinkState::Failed { short, full } => {
+                    assert_eq!(short, status);
+                    assert!(full.contains("Gofile"), "{full}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 
