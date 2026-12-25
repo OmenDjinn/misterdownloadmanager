@@ -98,7 +98,11 @@ in `sites/` (Google Drive: `sites/gdrive.rs`, its shared folders' pages read the
 `sites/rapidgator.rs`; LuluStream: `sites/lulustream.rs`; itch.io: `sites/itch.rs`, whose page's button is asked for the
 file's address by `download::itch_file`; WeTransfer: `sites/wetransfer.rs`, whose
 transfer pages and Download button addresses are turned into the file's signed address by its API,
-`download::wetransfer_file`): it turns the link into the file's
+`download::wetransfer_file`; Gofile: `sites/gofile.rs`, whose API gives a share's files to
+`download::gofile_file` and `hub.rs` for a guest's account and a token the site's own script makes,
+run in QuickJS as `pac.rs` runs a proxy script; Filekeeper: `sites/filekeeper.rs`; FileMirage:
+`sites/filemirage.rs`; the hosts whose pages check that a person is there, which are refused before
+asking: `sites/person.rs`): it turns the link into the file's
 address, reads the site's own pages (a confirmation form, a download button, an error page),
 names its refusals (`Error::Refused`) and,
 where the file's addresses expire, the page that gives a fresh one (`sites::origin`, asked again
@@ -112,7 +116,7 @@ pause (`FORM_REPOST_PAUSE`), up to `MAX_FORM_POSTS`, and then refuses in the sit
 (`sites::form_refused`). The lab server
 plays such a site on its real host names for the end-to-end tests (`labserver/src/drive.rs`,
 `labserver/src/mediafire.rs`, `labserver/src/rapidgator.rs`, `labserver/src/lulustream.rs`, `labserver/src/itch.rs`,
-`labserver/src/wetransfer.rs`).
+`labserver/src/wetransfer.rs`, `labserver/src/filehosts.rs`).
 
 FTP and FTPS (`ftp.rs`) go through the same planner, workers and state: a segment is `REST` +
 `RETR` on a control session instead of a ranged `GET`, `SIZE` and `MDTM` stand in for the

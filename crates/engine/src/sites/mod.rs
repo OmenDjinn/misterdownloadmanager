@@ -4,11 +4,14 @@
 //! module here.
 
 pub mod archive;
+mod filekeeper;
+mod filemirage;
 pub mod gdrive;
-mod gofile;
+pub(crate) mod gofile;
 pub(crate) mod itch;
 mod lulustream;
 mod mediafire;
+mod person;
 mod rapidgator;
 mod samefile;
 pub(crate) mod wetransfer;
@@ -113,17 +116,32 @@ pub(crate) fn read_info(answer: &[u8]) -> Option<Result<(String, Option<u64>), (
     mediafire::read_info(answer)
 }
 
-/// A link that names something that isn't a file (a Drive folder): refused before asking.
+/// A link that names something that isn't a file (a Drive folder, a file host's page that wants a
+/// person in a browser): refused before asking, and where a redirect leads to one.
 pub(crate) fn not_a_file(url: &Url) -> Option<Refusal> {
     gdrive::not_a_file(url)
-        .or_else(|| gofile::not_a_file(url))
+        .or_else(|| person::not_a_file(url))
         .or_else(|| wetransfer::not_a_file(url))
 }
 
 /// The address to ask instead of `url`, when `url` is a site's link to a file rather than the
 /// file (a Drive viewer link → its download address). None: ask `url` itself.
 pub(crate) fn rewrite(url: &Url) -> Option<Url> {
-    gdrive::rewrite(url).or_else(|| lulustream::rewrite(url))
+    gdrive::rewrite(url)
+        .or_else(|| lulustream::rewrite(url))
+        .or_else(|| filekeeper::rewrite(url))
+}
+
+/// `link`, over https as the site's own page asks: an http link to a site that only redirects to
+/// https there would send what is asked (an account's token) in the clear first. A port of its own
+/// is a server's that speaks what the link says (the lab's).
+fn secure(link: &Url) -> Url {
+    let mut link = link.clone();
+    if link.scheme() == "http" && link.port().is_none() {
+        // http to https: always taken.
+        let _ = link.set_scheme("https");
+    }
+    link
 }
 
 /// The refusal when the site at `at` still answers its form with the form after its last post
@@ -143,6 +161,10 @@ pub(crate) fn read_page(at: &Url, page: &[u8]) -> PageSays {
         rapidgator::read_page(at, &String::from_utf8_lossy(page))
     } else if lulustream::is_site(at) {
         lulustream::read_page(at, &String::from_utf8_lossy(page))
+    } else if filekeeper::expects_file(at) {
+        filekeeper::read_page(at, &String::from_utf8_lossy(page))
+    } else if filemirage::expects_file(at) {
+        filemirage::read_page(at, &String::from_utf8_lossy(page))
     } else {
         PageSays::Nothing
     }
@@ -151,13 +173,15 @@ pub(crate) fn read_page(at: &Url, page: &[u8]) -> PageSays {
 /// The page that gives `url` again when it stops working, for a site whose file addresses
 /// expire (MediaFire's, a few hours after its page gave one, #952; Rapidgator's, whose page is
 /// known only from `pages`: the browser's tab the download was started from and its Referer;
-/// itch.io's, the same, #2730):
+/// itch.io's, the same, #2730; FileMirage's, the same; Gofile's, whose address names its file):
 /// the download's origin (`download::Ctx::refresh_target`). None: `url` itself is all there is.
 pub(crate) fn origin(url: &Url, pages: &[Url]) -> Option<Url> {
     mediafire::origin(url)
         .or_else(|| rapidgator::origin(url, pages))
         .or_else(|| lulustream::origin(url, pages))
         .or_else(|| itch::origin(url, pages))
+        .or_else(|| filemirage::origin(url, pages))
+        .or_else(|| gofile::origin(url))
 }
 
 /// The link on `page` (answered at `at`) to the same file as `old`, a download's expired address
@@ -178,11 +202,11 @@ pub(crate) fn same_file_link_where(
 }
 
 /// `url` is a site's address for a file that expires (a signed link: Rapidgator's file hosts',
-/// itch.io's storage):
+/// itch.io's storage, AkiraBox's button's):
 /// a dead link's answer from it is the link expired (`Error::LinkExpired`), even when no page is
 /// known to ask for a fresh one.
 pub(crate) fn expiring(url: &Url) -> bool {
-    rapidgator::expiring(url) || itch::expiring(url)
+    rapidgator::expiring(url) || itch::expiring(url) || person::expiring(url)
 }
 
 /// `url`, a page a download was started from, without the key in it that is its owner's alone (a
@@ -193,7 +217,7 @@ pub fn page_without_key(url: &Url) -> Option<Url> {
 
 /// An answer that is a site's refusal by where it ended (`at`, asked as `asked`) and its status.
 pub(crate) fn refused(asked: &Url, at: &Url, status: u16) -> Option<Refusal> {
-    gdrive::refused(asked, at, status)
+    gdrive::refused(asked, at, status).or_else(|| filemirage::refused(at, status))
 }
 
 /// `a` and `b` are one party's hosts (Drive's three, Internet Archive's frontend and petabox
@@ -205,6 +229,13 @@ pub(crate) fn same_party(a: &Url, b: &Url) -> bool {
         || archive::same_party(a, b)
         || rapidgator::same_party(a, b)
         || lulustream::same_party(a, b)
+}
+
+/// The one cookie among `cookies`, given for `from`, that a site keeps for all its hosts, `to`
+/// among them, when the others are their own host's (Gofile's account): it goes along where
+/// credentials don't (`download::scoped_headers`).
+pub(crate) fn shared_cookie(from: &Url, to: &Url, cookies: &str) -> Option<String> {
+    gofile::shared_cookie(from, to, cookies)
 }
 
 /// The User-Agent a site's hosts want instead of MDM's default (Drive: a browser's, see
@@ -226,21 +257,39 @@ pub(crate) fn expects_file(at: &Url) -> bool {
         || mediafire::expects_file(at)
         || rapidgator::expects_file(at)
         || lulustream::expects_file(at)
+        || filekeeper::expects_file(at)
+        || filemirage::expects_file(at)
+        || gofile::expects_file(at)
+        || person::expects_file(at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #346: the check `download::get` makes before asking refuses gofile's page.
+    /// The check `download::get` makes before asking refuses a page that wants a person, and lets
+    /// Gofile's links (#346) through, which it asks its own way.
     #[test]
-    fn a_gofile_page_is_refused_before_asking() {
-        let url = Url::parse("https://gofile.io/d/AbC123").unwrap();
+    fn a_page_for_a_person_is_refused_before_asking() {
+        let of = |link: &str| not_a_file(&Url::parse(link).unwrap());
         assert_eq!(
-            not_a_file(&url),
+            of("https://buzzheavier.com/lab4crcode12"),
             Some(Refusal::NeedsBrowser {
-                site: "gofile".to_owned()
+                site: "Buzzheavier".to_owned()
             })
         );
+        assert_eq!(of("https://gofile.io/d/AbC123"), None);
+    }
+
+    #[test]
+    fn a_link_is_asked_over_https_unless_its_port_says_otherwise() {
+        for (link, asked) in [
+            ("http://gofile.io/d/x", "https://gofile.io/d/x"),
+            ("http://gofile.io:80/d/x", "https://gofile.io/d/x"),
+            ("https://gofile.io/d/x", "https://gofile.io/d/x"),
+            ("http://gofile.io:8080/d/x", "http://gofile.io:8080/d/x"),
+        ] {
+            assert_eq!(secure(&Url::parse(link).unwrap()).as_str(), asked);
+        }
     }
 }

@@ -118,6 +118,26 @@ A transfer that expired or that its sender deleted says **this WeTransfer link h
 deleted**: ask the sender for a new one. An end-to-end encrypted transfer can only be opened by
 the browser, so the add-on leaves it there.
 
+## File hosts' links
+
+A file host's link is a web page with a download button, not the file. With these, paste the page's
+link in **Add URL**, or click the button in the browser with the add-on on; either way MDM gets
+the file, over several connections, and asks the page for a fresh address by itself when the old
+one stops working:
+
+- **Gofile** (`https://gofile.io/d/…`): Link grabber lists the link's files, one or a whole folder
+  with its subfolders, to pick from. See [Gofile links](link-grabber.md#gofile-links).
+- **Filekeeper** (`https://filekeeper.net/…`).
+- **FileMirage** (`https://filemirage.com/file/…`).
+
+**AkiraBox**, **Buzzheavier** and **Viking File** check on their pages that a person is there. MDM
+leaves that check to you: pasted, their link says it **is a web page, not the file**. Open it in
+your browser and click its download button; the add-on hands the file to MDM. An AkiraBox address
+works for some minutes only, so start that download soon.
+
+A file that was deleted says so (**this Gofile link has expired or was deleted**), and one that
+wants a password or an account says to open its page in the browser.
+
 ## Download File Info
 
 MDM asks the server for the file's name and size, and shows them in **Download File Info**. Drag its edges to make it larger: **URL**, **Save to**, **File name** and **Description** widen with it, the buttons stay at its bottom, and the next one opens at the size you left it (each display scale keeps its own size; a window never opens larger than the screen). Hold the pointer over **Save to** or **File name** to see the whole path.

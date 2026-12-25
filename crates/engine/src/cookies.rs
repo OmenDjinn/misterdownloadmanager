@@ -223,6 +223,41 @@ impl CookieJar {
         }
     }
 
+    /// The value a request to `url` carries for the cookie `name`.
+    pub(crate) fn value(&self, url: &Url, name: &str) -> Option<String> {
+        let jar = self.0.lock().unwrap();
+        let found = jar.store.matches(url);
+        let cookie = found.iter().find(|c| c.name() == name)?;
+        Some(cookie.value().to_owned())
+    }
+
+    /// A site's script set the cookie `name` to `value` for `url`'s host: in place of every one of
+    /// that name a request there would carry, the browser's own for the whole domain too (sent
+    /// beside it, that one would say something else).
+    pub(crate) fn replace(&self, url: &Url, name: &str, value: &str) {
+        let mut jar = self.0.lock().unwrap();
+        let old: Vec<(String, String)> = jar
+            .store
+            .iter_any()
+            .filter(|c| c.name() == name && c.domain.matches(url))
+            .filter_map(|c| {
+                let path: &str = c.path.as_ref();
+                Some((c.domain.as_cow()?.into_owned(), path.to_owned()))
+            })
+            .collect();
+        for (domain, path) in old {
+            if jar.store.remove(&domain, &path, name).is_some() {
+                jar.count = jar.count.saturating_sub(1);
+            }
+        }
+        let Ok(at) = url.join("/") else { return };
+        let raw = RawCookie::build((name.to_owned(), value.to_owned()))
+            .path("/")
+            .secure(url.scheme() == "https")
+            .build();
+        jar.insert(&raw, &at);
+    }
+
     /// A request about to go to `url` with `headers`: the `Cookie` they carry is given to the
     /// jar ([`CookieJar::give`]) and taken out of them; the jar's own header for `url` goes in its
     /// place when `put` (a client that doesn't ask the jar itself: the browser-like connection).
@@ -271,6 +306,29 @@ impl reqwest::cookie::CookieStore for CookieJar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cookie a site's script sets takes the place of the browser's for the whole domain and
+    /// of one given for the host alone; the other cookies, and other sites', stay.
+    #[test]
+    fn a_replaced_cookie_is_the_only_one_of_its_name() {
+        let url = Url::parse("https://store1.files.example/download/x").unwrap();
+        let other = Url::parse("https://other.example/").unwrap();
+        let jar = CookieJar::new();
+        for domain in ["files.example", "other.example"] {
+            assert!(jar.add_browser("account", "old", domain, false, "/", true, None));
+        }
+        jar.give(&url, &HeaderValue::from_static("theme=dark"));
+        assert_eq!(jar.value(&url, "account").as_deref(), Some("old"));
+        jar.replace(&url, "account", "new");
+        assert_eq!(
+            jar.header_for(&url).unwrap(),
+            HeaderValue::from_static("account=new; theme=dark")
+        );
+        assert_eq!(jar.value(&other, "account").as_deref(), Some("old"));
+        jar.replace(&url, "account", "newer");
+        assert_eq!(jar.value(&url, "account").as_deref(), Some("newer"));
+        assert_eq!(jar.len(), 3);
+    }
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()

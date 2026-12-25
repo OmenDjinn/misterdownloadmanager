@@ -3203,6 +3203,19 @@ fn video_goes(start_now: bool, from_menu: bool, queue_panel: bool) -> VideoGoes 
     }
 }
 
+/// A package's address `url` the command `cmd` gave, for Link grabber. Without the page the
+/// browser's right-click command says it was on: Link grabber reads only an address given on its
+/// own, never a page's links in turn, and this one was picked by hand.
+fn package_sent(url: &url::Url, cmd: &ipc::Command) -> crate::transfer::Imported {
+    crate::transfer::Imported {
+        url: url.to_string(),
+        cookies: cmd.cookies.clone(),
+        user_agent: cmd.user_agent.clone(),
+        private: cmd.private,
+        ..Default::default()
+    }
+}
+
 /// A download's cookie jar holding the browser's cookies the extension handed over with it
 /// (#1540), each with the domain and path the browser keeps for it; none when it sent none (the
 /// engine makes an empty one, for the cookies servers set on the way).
@@ -7223,26 +7236,17 @@ impl App {
             return;
         }
         // A Hugging Face repository or folder, a GitHub release or tag (#1772), a Google Drive
-        // folder (#2032), given on the command line (`/d`), dropped alone or sent by the browser
-        // (its right-click command, with its sign-in): its files in Link grabber, as from Add
-        // URL. Silent (`/n`, a script's command line) asks nothing: the address is downloaded as
-        // it is.
+        // folder (#2032), a Gofile share, given on the command line (`/d`), dropped alone or sent
+        // by the browser (its right-click command, with its sign-in): its files in Link grabber,
+        // as from Add URL. Silent (`/n`, a script's command line) asks nothing: the address is
+        // downloaded as it is.
         if !cmd.silent
             && cmd.name.is_none()
             && cmd.post.is_none()
             && mdm_engine::hub::Source::of(&url).is_some()
         {
             self.show_for_dialog(ctx);
-            let found = crate::transfer::Imported {
-                url: url.to_string(),
-                referer: cmd.referer.clone(),
-                page: cmd.page_url.clone(),
-                cookies: cmd.cookies.clone(),
-                user_agent: cmd.user_agent.clone(),
-                private: cmd.private,
-                ..Default::default()
-            };
-            self.grab_package(found, ctx);
+            self.grab_package(package_sent(&url, &cmd), ctx);
             return;
         }
         // A phone: a video's page shared or opened with MDM (YouTube, Instagram…) goes to the
@@ -25760,6 +25764,32 @@ mod referrer_tests {
                 "https://drive.google.com/file/d/1s52ek_4YTDRt_EOkx1FS53u-vJa0c4nu/view?authuser=user%26name%23test"
             )
         );
+    }
+
+    /// A shared folder's link right-clicked on a web page is read for its files, with the browser's
+    /// sign-in, as a pasted one is: the page it was on left it in Link grabber as a row that was
+    /// never read.
+    #[test]
+    fn a_folder_sent_from_a_page_is_read() {
+        use super::start_disk_tests::app_with;
+        use super::{ipc, package_sent};
+        for link in [
+            "https://drive.google.com/drive/folders/1s52ek_4YTDRt_EOkx1FS53u-vJa0c4nu",
+            "https://gofile.io/d/AbC123",
+        ] {
+            let url = url::Url::parse(link).unwrap();
+            let sent = ipc::Command {
+                referer: Some("https://example.com/post".into()),
+                page_url: Some("https://example.com/post".into()),
+                cookies: Some("a=b".into()),
+                ..Default::default()
+            };
+            let mut app = app_with(Vec::new());
+            app.grab_package(package_sent(&url, &sent), &egui::Context::default());
+            let reads = app.grabber.as_ref().expect("Link grabber opens").to_read();
+            assert_eq!(reads.len(), 1, "{link}");
+            assert_eq!(reads[0].2.cookies.as_deref(), Some("a=b"));
+        }
     }
 
     /// The quality menu leaves a Drive file's player to the button's click (the file itself).

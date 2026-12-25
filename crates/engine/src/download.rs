@@ -1013,7 +1013,8 @@ impl From<disk::Refusal> for Error {
 /// The request headers to send to `to` when they were given for `from`: credentials
 /// (cookies, authorization) never follow a redirect to another host or from https down to
 /// http — as reqwest does while it follows the redirect itself — except between one site's own
-/// hosts (`sites::same_party`: a Drive link's cookies go to Drive's file host).
+/// hosts (`sites::same_party`: a Drive link's cookies go to Drive's file host), and one cookie a
+/// site sets for all of them (`sites::shared_cookie`).
 pub fn scoped_headers(headers: &HeaderMap, from: &Url, to: &Url) -> HeaderMap {
     let mut h = headers.clone();
     let same_host = (from.host_str() == to.host_str()
@@ -1021,7 +1022,10 @@ pub fn scoped_headers(headers: &HeaderMap, from: &Url, to: &Url) -> HeaderMap {
         || sites::same_party(from, to);
     let downgrade = from.scheme() == "https" && to.scheme() != "https";
     if !same_host || downgrade {
+        let shared = header_str(headers, header::COOKIE)
+            .and_then(|cookies| sites::shared_cookie(from, to, cookies));
         drop_credentials(&mut h);
+        add_cookies(&mut h, shared.as_slice());
     }
     h
 }
@@ -1156,6 +1160,10 @@ pub(crate) struct Client {
     rules: Option<RuleHeaders>,
     /// The client's own record of redirects to a GET, when it sends a form (`Options::post`).
     as_get: Option<AsGet>,
+    /// The User-Agent it asks with when a request's own headers have none (`Options::user_agent`).
+    agent: String,
+    /// The way its requests take: the proxy, and the network adapter.
+    way: (Proxy, crate::net::Route),
 }
 
 impl Client {
@@ -3200,7 +3208,7 @@ impl Ctx {
                 self.opts.cookie_jar.as_deref(),
             )
             .await
-            .filter(|(u, _)| *u != current)
+            .filter(|(u, headers)| *u != current || self.other_account(u, headers))
             .map(|f| (f, false)),
             None => None,
         };
@@ -3236,6 +3244,13 @@ impl Ctx {
         t.at_browser_final = false;
         t.generation += 1;
         true
+    }
+
+    /// Whether `headers`, a fresh look's for the target's own address `url`, name another account
+    /// than the target's: Gofile gives a file at one address, to whoever has an account's cookie.
+    fn other_account(&self, url: &Url, headers: &HeaderMap) -> bool {
+        let of = |h: &HeaderMap| header_str(h, header::COOKIE).and_then(sites::gofile::account_of);
+        sites::gofile::is_store(url) && of(headers) != of(&self.target_headers())
     }
 
     /// The headers the download asks its target with now.
@@ -3690,6 +3705,8 @@ fn client_with(
         http,
         rules: opts.rule_headers.clone(),
         as_get: opts.post.as_ref().map(|_| as_get.clone()),
+        agent: opts.user_agent.clone(),
+        way: (opts.proxy.clone(), opts.route.clone()),
     })
 }
 
@@ -6495,6 +6512,8 @@ async fn get(
         .contains_key(header::AUTHORIZATION)
         || !url.username().is_empty()
         || url.password().is_some();
+    // Gofile's API gave the file's address already (`gofile_file`).
+    let mut through_gofile = false;
     // A site's link is asked at its file's address (a Drive link: Drive's file host), the same
     // party, so the user's cookies go too. A form's POST goes where it was given.
     if post.is_none() {
@@ -6517,6 +6536,11 @@ async fn get(
             let next = itch_file(client, &url, file, &headers, site_agent, jar, cancel).await?;
             headers = scoped_headers(&headers, &url, &next);
             url = next;
+        }
+        // A Gofile share's page (#346): its API gives the file's address.
+        if sites::gofile::share(&url).is_some() {
+            (url, headers) = gofile_file(client, &url, &headers, jar, cancel).await?;
+            through_gofile = true;
         }
     }
     // After a page's redirect, a page read but leading nowhere is asked for again, as is.
@@ -6595,6 +6619,14 @@ async fn get(
         }
         // Where the HTTP redirects ended: the headers' credentials follow as reqwest's did.
         headers = scoped_headers(&headers, &url, &from);
+        // They may end at a page that isn't a file's (an AkiraBox address that expired leads back
+        // to its file's page).
+        if is_web_page(resp.headers())
+            && !named(resp.headers())
+            && let Some(r) = sites::not_a_file(&from)
+        {
+            return Err(Error::Refused(r));
+        }
         // A site's page, without a file name, where its file was expected: the site talking
         // (a page it changed, a wall), never the file. A form's answer too (#2461): a form
         // posted again after its token was spent answers with its page.
@@ -6633,6 +6665,19 @@ async fn get(
             next
         } else if let Some(next) = site_link {
             (Duration::ZERO, next)
+        } else if is_web_page(resp.headers()) && sites::gofile::share(&from).is_some() {
+            // A Gofile file host leads to the file's page without an account's cookie; with the
+            // one its API just gave, it isn't giving the file now.
+            if through_gofile {
+                return Err(Error::Refused(Refusal::NotTaken {
+                    site: sites::gofile::SITE.to_owned(),
+                }));
+            }
+            through_gofile = true;
+            drop(resp);
+            (url, headers) = gofile_file(client, &from, &headers, jar, cancel).await?;
+            hops += 1;
+            continue;
         } else if let Some(transfer) = transfer {
             drop(resp);
             let next = wetransfer_file(client, &from, &transfer, &headers, site_agent, jar, cancel)
@@ -6830,7 +6875,213 @@ async fn itch_file(
     sites::itch::read_answer(&answer).map_err(Error::Refused)
 }
 
-/// How long a site's own page or API may take to give a file's address (`itch_file`).
+/// The address of the file of a Gofile share's `link` (`sites::gofile`), and the headers to ask it
+/// with: the download's, scoped to it, with the cookie of the account Gofile's API was asked as.
+/// The page's script sets that cookie, so the jar's is that one too, not the browser's when a
+/// guest's account took the place of one that ended.
+async fn gofile_file(
+    client: &Client,
+    link: &Url,
+    headers: &HeaderMap,
+    jar: Option<&crate::cookies::CookieJar>,
+    cancel: &CancellationToken,
+) -> Result<(Url, HeaderMap), Error> {
+    let id = sites::gofile::share(link).unwrap_or_default().to_owned();
+    let mut api = Gofile::new(client, link, headers, jar, cancel);
+    // Two are enough to know whether it holds one file only.
+    let (contents, account) = api.contents(&id, 1, 2).await?;
+    let file = sites::gofile::only_file(contents).map_err(Error::Refused)?;
+    let mut with = scoped_headers(headers, link, &file.address);
+    if let Some(jar) = jar {
+        jar.replace(&file.address, sites::gofile::COOKIE, &account);
+    }
+    add_cookies(&mut with, &[sites::gofile::cookie(&account)]);
+    Ok((file.address, with))
+}
+
+/// A guest account Gofile's API gave (`sites::gofile`), for the address it was asked at, the
+/// User-Agent and the way it was asked with ([`Client`]'s): one serves every download of the
+/// session, as one serves a browser's, but never two ways to the site, which it would tie together.
+struct GofileGuest {
+    api: Url,
+    agent: String,
+    way: (Proxy, crate::net::Route),
+    token: String,
+}
+
+static GOFILE_GUESTS: tokio::sync::Mutex<Vec<GofileGuest>> =
+    tokio::sync::Mutex::const_new(Vec::new());
+
+/// Gofile's API (`sites::gofile`), asked as the page of the share `link` asks it.
+pub(crate) struct Gofile<'a> {
+    client: &'a Client,
+    link: &'a Url,
+    /// The download's User-Agent: the website token is made for it.
+    agent: String,
+    /// The account signed in to in the browser, until Gofile doesn't know it.
+    own: Option<String>,
+    /// The account asked as, and the website token made for it.
+    key: Option<(String, String)>,
+    cancel: &'a CancellationToken,
+}
+
+impl<'a> Gofile<'a> {
+    pub(crate) fn new(
+        client: &'a Client,
+        link: &'a Url,
+        headers: &HeaderMap,
+        jar: Option<&crate::cookies::CookieJar>,
+        cancel: &'a CancellationToken,
+    ) -> Gofile<'a> {
+        let own = header_str(headers, header::COOKIE).and_then(sites::gofile::account_of);
+        // The browser's cookies may have come with the domain each belongs to.
+        let in_jar = || {
+            let page = sites::gofile::page(link, "")?;
+            let token = jar?.value(&page, sites::gofile::COOKIE)?;
+            sites::gofile::account_of(&sites::gofile::cookie(&token))
+        };
+        Gofile {
+            client,
+            link,
+            agent: header_text(headers, header::USER_AGENT).unwrap_or(client.agent.clone()),
+            own: own.or_else(in_jar),
+            key: None,
+            cancel,
+        }
+    }
+
+    /// Not told how, or not given: the browser may be.
+    fn refused() -> Error {
+        Error::Refused(Refusal::NeedsBrowser {
+            site: sites::gofile::SITE.to_owned(),
+        })
+    }
+
+    /// What the share, folder or file `id` holds (page `page`, `per_page` on each), with the
+    /// account it was told to. An account Gofile doesn't know any more (a guest's that ended, a
+    /// browser's signed out) is replaced once by a new guest's.
+    pub(crate) async fn contents(
+        &mut self,
+        id: &str,
+        page: usize,
+        per_page: usize,
+    ) -> Result<(sites::gofile::Contents, String), Error> {
+        use sites::gofile::{Answer, contents, read_contents};
+        let to = contents(self.link, id, page, per_page).ok_or_else(Self::refused)?;
+        let mut renewed = false;
+        loop {
+            let (account, website) = match self.key.take() {
+                Some(key) => key,
+                None => self.make_key().await?,
+            };
+            let with = [
+                (header::AUTHORIZATION, format!("Bearer {account}")),
+                (
+                    header::HeaderName::from_static("x-website-token"),
+                    website.clone(),
+                ),
+                (
+                    header::HeaderName::from_static("x-bl"),
+                    sites::gofile::LANGUAGE.to_owned(),
+                ),
+            ];
+            let answer = self.ask(to.clone(), None, with, GOFILE_ANSWER_MAX).await?;
+            match read_contents(&to, &answer) {
+                Answer::Contents(c) => {
+                    self.key = Some((account.clone(), website));
+                    return Ok((c, account));
+                }
+                Answer::Refused(r) => return Err(Error::Refused(r)),
+                Answer::WrongAccount if self.own.take().is_some() => {}
+                Answer::WrongAccount => {
+                    GOFILE_GUESTS.lock().await.retain(|g| g.token != account);
+                    if std::mem::replace(&mut renewed, true) {
+                        return Err(Self::refused());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The browser's account or a guest's, and the website token the site's script makes for it.
+    async fn make_key(&self) -> Result<(String, String), Error> {
+        let account = match &self.own {
+            Some(own) => own.clone(),
+            None => self.guest().await?,
+        };
+        let from = sites::gofile::script(self.link).ok_or_else(Self::refused)?;
+        let script = self.ask(from, None, [], PAGE_PEEK).await?;
+        let (token, agent) = (account.clone(), self.agent.clone());
+        let website = tokio::task::spawn_blocking(move || {
+            sites::gofile::website_token(&String::from_utf8_lossy(&script), &token, &agent)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|made| made)
+        // A script that changed past what is run here: the browser still runs it.
+        .map_err(|_| Self::refused())?;
+        Ok((account, website))
+    }
+
+    /// The session's guest account, made when there is none.
+    async fn guest(&self) -> Result<String, Error> {
+        let api = sites::gofile::accounts(self.link).ok_or_else(Self::refused)?;
+        let way = &self.client.way;
+        // Held while one is made: downloads started together share it.
+        let mut guests = cancellable(self.cancel, async { Ok(GOFILE_GUESTS.lock().await) }).await?;
+        let known = guests
+            .iter()
+            .find(|g| g.api == api && g.agent == self.agent && g.way == *way);
+        if let Some(guest) = known {
+            return Ok(guest.token.clone());
+        }
+        let answer = self
+            .ask(api.clone(), Some(&Bytes::new()), [], API_INFO_MAX)
+            .await?;
+        let token = sites::gofile::read_account(&answer).ok_or_else(Self::refused)?;
+        guests.push(GofileGuest {
+            api,
+            agent: self.agent.clone(),
+            way: way.clone(),
+            token: token.clone(),
+        });
+        Ok(token)
+    }
+
+    /// One request, with none of the download's own headers but its User-Agent: what it answered,
+    /// a refusal too (its words say which).
+    async fn ask(
+        &self,
+        to: Url,
+        post: Option<&Bytes>,
+        with: impl IntoIterator<Item = (header::HeaderName, String)>,
+        max: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut req = build(self.client, to, post, &HeaderMap::new(), false, None)
+            .header(header::ACCEPT_LANGUAGE, sites::gofile::LANGUAGE)
+            .timeout(SITE_API_WAIT);
+        if let Ok(agent) = header_value(&self.agent) {
+            req = req.header(header::USER_AGENT, agent);
+        }
+        for (name, value) in with {
+            req = req.header(name, value);
+        }
+        let resp = cancellable(self.cancel, async { Ok(req.send().await?) }).await?;
+        match resp.status() {
+            s if is_bot_check(s, resp.headers()) => Err(Self::refused()),
+            s if s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::SERVICE_UNAVAILABLE => {
+                Err(Error::Throttled(s, retry_after(resp.headers())))
+            }
+            s if s.is_server_error() => Err(Error::Status(s)),
+            _ => read_up_to(resp, max, self.cancel).await,
+        }
+    }
+}
+
+/// The most of Gofile's list of a folder's files read (a page of 1,000 is about 700 KB).
+const GOFILE_ANSWER_MAX: usize = 4 << 20;
+
+/// How long a site's own page or API may take to give a file's address (`itch_file`, `Gofile`).
 const SITE_API_WAIT: Duration = Duration::from_secs(30);
 
 /// How long WeTransfer's API may take to give a file's address (`wetransfer_file`).

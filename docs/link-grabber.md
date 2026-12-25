@@ -19,6 +19,7 @@
 - **A folder.** Paste or copy the address of an `ftp://` folder (`ftp://ftp.example.org/pub/`) or of the page a web server makes of a folder ("Index of /pub/"), and MDM lists every file in it and in its subfolders, each folder's files in a package of their own. See [Folders](#folders).
 - **A Hugging Face model or dataset, a GitHub release.** Paste the address of a model or dataset on Hugging Face, of a folder in one, or of a release on GitHub, in **Add URL** or here, and MDM lists every file in it, with its size and folder. See [Models, datasets and releases](#models-datasets-and-releases).
 - **A Google Drive folder.** Paste a shared folder's link (`https://drive.google.com/drive/folders/…`) in **Add URL** or here, or right-click it in the browser and choose **Download with Mister Download Manager**, and MDM lists every file in it and in its subfolders. See [Google Drive folders](#google-drive-folders).
+- **A Gofile link.** Paste it (`https://gofile.io/d/…`) in **Add URL** or here, and MDM lists the files it leads to, its subfolders' too. See [Gofile links](#gofile-links).
 - **Click'n'Load** buttons on link sites, once you turn it on. See [Click'n'Load](#clicknload).
 
 Magnet links are listed with the web links, from every one of these: a page's links in the browser, a page MDM reads, Add URL's page files, a pasted or copied text, a list. A magnet link shows as **Magnet link** and isn't looked up: once you click **Start** or **Add to queue**, MDM finds the torrent's files and adds it with all of them, in the package's folder (or the **Torrents** folder when the package has none), in the queue you chose. The same torrent is listed once, however its magnet links differ (its name, its trackers): MDM tells them apart by the torrent's hash.
@@ -81,6 +82,15 @@ Paste a shared folder's link, the one Drive's **Share → Copy link** gives (`ht
 - **Folders shared with your account only.** Sign in to Google in your browser, right-click the folder's link there and choose **Download with Mister Download Manager**: the browser add-on passes your Google sign-in with it, and MDM uses it for the folder's pages and its files, on Google Drive only. Pasted without one, the folder's row says **Needs a sign-in**.
 - **50 items a folder.** Drive's page lists a folder's first 50 items, so a folder (or a subfolder) with more shows only 50 of them. The Source line says so when a folder shows 50; Drive's own **Download** on the folder gets all of it, as a zip, which the browser add-on hands to MDM.
 - **Names.** Drive lets a name hold characters a disk doesn't take (`a/b`, `x:y`) or be a Windows device's name (`CON`); MDM makes them plain names (`a_b`, `x_y`, `_CON`), as for any download. A name that is only dots (`..`) is left out, and the Source line counts it. A file's address is made from its Drive ID, never taken from the page.
+
+## Gofile links
+
+Paste a Gofile link (`https://gofile.io/d/…`) in **Add URL** (**Ctrl+N**) or in Link grabber with **Ctrl+V**. MDM asks Gofile for its files as Gofile's own page does, and opens Link grabber with all of them in one package, **ticked**, each with its name, its size and the subfolder it is in. A link to a single file lists that file. Its **Save to** is a folder of the share's name under your download folder (**Options → Save to**), and each file keeps its subfolders inside it. **Start** or **Add to queue** adds them as one group, with one summary when the last is done.
+
+- **Checked against Gofile's digest.** Gofile tells an MD5 for each file. MDM checks the finished file against it, as **Verify checksum** does.
+- **As a guest.** Gofile gives its files only to an account, and makes a guest's for anyone who opens a link; MDM asks for one too, and uses it until it closes. Right-click a link in the browser and choose **Download with Mister Download Manager** to use the account you are signed in to there.
+- **Links with a password**, and files Gofile keeps for its paying accounts, are left to the browser: their row says so.
+- **Limits.** At most 50 folders are read for one link; the Source line says when there was more.
 
 ## Click'n'Load
 

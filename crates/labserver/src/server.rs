@@ -69,7 +69,9 @@ use tokio::task::JoinHandle;
 
 use crate::content;
 use crate::faults::{CLEARANCE, Faults, challenge_page, every, has_cookie, parse_flag};
-use crate::{debrid, drive, itch, lulustream, mediafire, pages, rapidgator, streams, wetransfer};
+use crate::{
+    debrid, drive, filehosts, itch, lulustream, mediafire, pages, rapidgator, streams, wetransfer,
+};
 
 const CHUNK: u64 = 64 * 1024;
 
@@ -782,6 +784,8 @@ impl Drop for LabServer {
 /// fake Google Drive (`drive`, which answers 404 for any host but Google's). LuluStream's go to
 /// the fake LuluStream (`lulustream`), with the request's body (its form's POST), itch.io's to the
 /// fake itch.io (`itch`), with its button's, and WeTransfer's to the fake WeTransfer (`wetransfer`), with its API's JSON.
+/// Gofile's, Filekeeper's, FileMirage's, AkiraBox's, Buzzheavier's and Viking File's go to the fake
+/// file hosts (`filehosts`).
 async fn by_host(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -813,6 +817,10 @@ async fn by_host(
     if wetransfer::HOSTS.contains(&name) {
         let (name, port) = (name.to_owned(), port.to_owned());
         return wetransfer::handle(shared, peer, method, uri, headers, &body, &name, &port).await;
+    }
+    if filehosts::HOSTS.contains(&name) {
+        let (name, port) = (name.to_owned(), port.to_owned());
+        return filehosts::handle(shared, peer, method, uri, headers, &body, &name, &port).await;
     }
     drive::handle(State(shared), ConnectInfo(peer), method, uri, headers).await
 }
@@ -1164,6 +1172,24 @@ WETRANSFER  a fake one for the engine's tests, on WeTransfer's host names (resol
                             browser's service worker answers it)
   download.wetransfer.com   /t<expiry unix ms>/ID/NAME (file params and faults as /gen): the file
                             until then, 403 after
+
+FILE HOSTS  fake ones for the engine's tests, on their host names (resolve filehosts::HOSTS to this
+    server); hand-made pages and answers (src/filehosts.rs). KIB: a file's size, 7 digits
+  gofile.io                 /d/ID: a page that downloads only with its scripts; /js/wt.obf.js: the
+                            script that makes the website token
+  api.gofile.io             POST /accounts: a guest's token; /contents/ID with it and the website
+                            token: S<KIB> a file, O<KIB> a folder with one, F<N> with N files and
+                            a subfolder, E0000000 empty, P0000064 with a password
+  store1.gofile.io          /download/web/ID/NAME: the file for the account's cookie, else 302 to
+                            its page
+  filekeeper.net            /CODE[/NAME]: 302 to /download; /download?op=download2&id=CODE (or
+                            posted): 302 to edge01.fetchio.cc's file (CODE: k<KIB>live, or
+                            k<KIB>once: two requests to an address), or its error page
+  filemirage.com            /file/CODE (m<KIB>, or b<KIB>: two requests to an address): a page with
+                            its button's address, which leads to store1.filemirage.com's file
+  akirabox.to               /CODE/file: a page for a person; /download/live<KIB>/NAME: the file;
+                            any other: 302 to a file's page
+  buzzheavier.com, vikingfile.com, vik1ngf1le.online   pages for a person
 
 HTTPS  --tls serves all of it over HTTPS as localhost, its certificate from a test CA made at start
   (written next to the log, or printed); --tls-cert picks a faulty one (a connection's fault,
@@ -1674,6 +1700,19 @@ fn url_path(path: &str) -> String {
 }
 
 impl Shared {
+    /// Whether `what` is asked for the first time (a fake site's ticket that works once).
+    pub(crate) fn first_use(&self, what: &str) -> bool {
+        let mut served = self.link_uses.lock().unwrap();
+        let n = served.entry(what.to_owned()).or_insert(0);
+        *n += 1;
+        *n == 1
+    }
+
+    /// Whether [`Shared::first_use`] was asked about `what`.
+    pub(crate) fn used(&self, what: &str) -> bool {
+        self.link_uses.lock().unwrap().contains_key(what)
+    }
+
     /// `name` (a relative path, `/`-separated) in `Config::files`; None without one, or for a
     /// name that would leave it.
     pub(crate) fn file_path(&self, name: &str) -> Option<std::path::PathBuf> {
